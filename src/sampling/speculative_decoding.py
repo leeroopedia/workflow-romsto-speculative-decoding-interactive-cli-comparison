@@ -1,0 +1,251 @@
+"""
+Speculative decoding algorithm for accelerated LLM inference.
+
+Implements the approach from *Fast Inference from Transformers via Speculative
+Decoding* (Leviathan et al., 2023). A smaller "drafter" model proposes gamma
+tokens at each step, and the larger "target" model verifies them in a single
+forward pass using rejection sampling. Accepted drafts skip expensive target
+forward passes, while rejected drafts are corrected using an adjusted
+distribution.
+"""
+
+import torch
+from torch.nn import Module
+from src.utils.logits_processor import LogitsProcessor, GreedyProcessor
+from transformers.cache_utils import DynamicCache
+from src.utils.caching import prune_cache
+import src.utils.printing as printing
+from typing import List, Tuple
+
+
+def max_fn(x: torch.Tensor) -> torch.Tensor:
+    """Normalize the positive part of a distribution.
+
+    Computes ``norm(max(0, x))`` — used to adjust the sampling distribution
+    when a draft token is rejected.
+
+    Args:
+        x: Difference distribution (target - drafter probabilities).
+
+    Returns:
+        Normalized positive-part distribution.
+    """
+    x_max = torch.where(x > 0, x, torch.zeros_like(x))
+    x_max_sum = torch.sum(x_max, dim=-1, keepdim=True)
+    return x_max / x_max_sum
+
+
+@torch.no_grad()
+def speculative_generate(
+    inputs: List[int],
+    drafter: Module,
+    target: Module,
+    tokenizer=None,
+    gamma: int = 5,
+    logits_processor: LogitsProcessor = GreedyProcessor(),
+    max_gen_len: int = 40,
+    eos_tokens_id: int | List[int] = 1,
+    pad_token_id: int = 0,
+    use_cache: bool = False,
+    skip_sample_adjustment: bool = False,
+    first_target: bool = True,
+    debug: bool = False,
+) -> Tuple[List[int], float]:
+    """Generate text using speculative decoding with a drafter model.
+
+    The drafter proposes ``gamma`` tokens at each step. The target model
+    evaluates all proposals in one forward pass. Rejection sampling determines
+    how many drafts to accept, and a corrected token is sampled for the first
+    rejected position.
+
+    Args:
+        inputs: Input token IDs (batch size 1).
+        drafter: The smaller draft model.
+        target: The larger target model.
+        tokenizer: Tokenizer instance (used for debug printing).
+        gamma: Number of draft tokens per speculative step.
+        logits_processor: Sampling strategy.
+        max_gen_len: Maximum number of new tokens to generate.
+        eos_tokens_id: End-of-sequence token ID(s).
+        pad_token_id: Padding token ID.
+        use_cache: Whether to use KV-cache.
+        skip_sample_adjustment: If ``True``, skip the ``max_fn`` correction
+            when a draft is rejected.
+        first_target: If ``True``, run a target prefill step before the
+            speculative loop to prime the KV-cache.
+        debug: Whether to print color-coded debug visualization.
+
+    Returns:
+        A tuple of (generated_token_ids, acceptance_rate).
+
+    Note:
+        Only works for decoder-only models. The drafter and target must share
+        the same vocabulary size.
+    """
+    drafter_cache, target_cache = None, None
+
+    list_tokens_id = (
+        eos_tokens_id if isinstance(eos_tokens_id, list) else [eos_tokens_id]
+    )
+    stop_tokens = torch.tensor(
+        list_tokens_id, dtype=torch.long, device=target.device
+    ).unsqueeze(1)
+
+    drafts_accepted, drafts_speculated = 0.0, 0.0
+
+    vocabulary_size = target.config.vocab_size
+
+    # Prepare input tensor
+    prompt_len = len(inputs)
+    max_seq_length = (
+        target.config.max_position_embeddings
+        if hasattr(target.config, "max_position_embeddings")
+        else (
+            target.config.max_context_length
+            if hasattr(target.config, "max_context_length")
+            else 1024
+        )
+    )
+    total_len = min(max_seq_length, prompt_len + max_gen_len)
+    input_ids = torch.full(
+        (1, total_len), pad_token_id, dtype=torch.long, device=target.device
+    )
+    input_ids[0, :prompt_len] = torch.tensor(
+        inputs, dtype=torch.long, device=target.device
+    )
+
+    current_position = prompt_len
+
+    if first_target:
+        Mp = target(
+            input_ids=input_ids[..., :current_position],
+            past_key_values=target_cache,
+            use_cache=use_cache,
+        )
+        target_cache = Mp.past_key_values
+        p_p = logits_processor(Mp.logits[..., -1, :])
+        t = logits_processor.sample(p_p)
+        input_ids[0, current_position] = t
+        current_position += 1
+
+        if torch.isin(t, stop_tokens):
+            if debug:
+                printing.end_token_found(0)
+            return input_ids[0, prompt_len:current_position].tolist(), 0
+
+        if debug:
+            printing.initial_step(t, tokenizer)
+
+    while current_position < total_len:
+        corrected_gamma = min(gamma, total_len - current_position - 1)
+        q = torch.zeros(
+            (1, corrected_gamma, vocabulary_size), device=target.device
+        )
+
+        input_ids = input_ids.to(drafter.device)
+
+        # Generate gamma drafts
+        for k in range(corrected_gamma):
+            Mq = drafter(
+                input_ids=input_ids[..., :current_position + k],
+                past_key_values=drafter_cache,
+                use_cache=use_cache,
+            )
+            drafter_cache = Mq.past_key_values
+
+            draft_logits = Mq.logits[..., -1, :]
+            draft_probs = logits_processor(draft_logits)
+            q[0, k] = draft_probs.to(target.device)
+            xi = logits_processor.sample(draft_probs)
+            input_ids[0, current_position + k] = xi
+        drafts_speculated += corrected_gamma
+        input_ids = input_ids.to(target.device)
+
+        # Run target model on drafts
+        Mp = target(
+            input_ids=input_ids[..., :current_position + corrected_gamma],
+            past_key_values=target_cache,
+            use_cache=use_cache,
+        )
+        target_cache = Mp.past_key_values
+        draft_logits = Mp.logits[
+            ..., current_position - 1:current_position + corrected_gamma - 1, :
+        ]
+        p = logits_processor(draft_logits)
+
+        # Rejection sampling
+        r = torch.rand(corrected_gamma, device=target.device)
+        fractions = p / q
+        n = corrected_gamma
+        for i in range(corrected_gamma):
+            if r[i] > fractions[0, i, input_ids[0, current_position + i]]:
+                n = i
+                break
+
+        drafts_accepted += n
+
+        # Check for end token in accepted drafts
+        stop_locations = torch.nonzero(
+            torch.eq(
+                input_ids[..., current_position:current_position + n], stop_tokens
+            )
+        )
+        if stop_locations.shape[0] > 0:
+            stop_location = stop_locations[0, 1].item()
+            if debug:
+                printing.end_token_found(stop_location)
+            return (
+                input_ids[0, prompt_len:current_position + stop_location + 1].tolist(),
+                drafts_accepted / drafts_speculated,
+            )
+
+        # Adjust distribution from target model
+        if n == corrected_gamma:
+            p_p = Mp.logits[..., current_position + corrected_gamma - 1, :]
+            p_p = logits_processor(p_p)
+        else:
+            if use_cache:
+                drafter_cache = prune_cache(drafter_cache, corrected_gamma - n)
+                target_cache = prune_cache(
+                    target_cache, corrected_gamma - n + 1
+                )
+
+            if not skip_sample_adjustment:
+                p_p = max_fn(p[..., n, :] - q[0, n, :])
+            else:
+                p_p = p[..., n, :]
+        x = logits_processor.sample(p_p)
+
+        if debug:
+            generated = input_ids.clone().detach()
+
+        input_ids[0, current_position + n:current_position + corrected_gamma] = (
+            pad_token_id
+        )
+        input_ids[0, current_position + n] = x
+
+        if debug:
+            printing.speculative_step(
+                tokenizer,
+                generated,
+                input_ids,
+                n,
+                prompt_len,
+                current_position,
+                corrected_gamma,
+            )
+
+        current_position += n + 1
+
+        if torch.isin(x, stop_tokens):
+            if debug:
+                printing.end_token_found(n)
+            return (
+                input_ids[0, prompt_len:current_position].tolist(),
+                drafts_accepted / drafts_speculated,
+            )
+
+    return (
+        input_ids[0, prompt_len:].tolist(),
+        drafts_accepted / drafts_speculated,
+    )

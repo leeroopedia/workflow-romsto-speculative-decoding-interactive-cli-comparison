@@ -1,0 +1,45 @@
+# Default configuration for the Speculative Decoding Interactive CLI
+#
+# These values match the defaults used when launching the CLI without arguments.
+# Edit this file or pass CLI flags to override.
+
+# Model configuration
+models:
+  target: "meta-llama/Llama-3.2-3B-Instruct"
+  drafter: "meta-llama/Llama-3.2-1B-Instruct"
+  target_quantize: true      # int8 quantization for target model
+  drafter_quantize: true     # int8 quantization for drafter model
+  device: "cuda"             # "cuda" or "cpu"
+
+# Generation parameters
+generation:
+  gamma: 4                   # Number of draft tokens per speculative step
+  max_gen_len: 35            # Maximum new tokens to generate
+  chat_mode: true            # Apply chat template for instruction-tuned models
+
+# Sampling strategy
+# Options: greedy, multinomial, topk, nucleus, topknucleus
+sampling:
+  strategy: "greedy"
+  temperature: 1.0
+  # top_k: 50               # Uncomment for topk/topknucleus
+  # top_p: 0.9              # Uncomment for nucleus/topknucleus
+
+# N-gram assisted decoding
+ngram:
+  type: "basic"              # "basic" (multi-level NGramStorage) or "onelevel"
+  n: 3                       # N-gram order
+  top_k_filler: 3            # Top-k tokens fed back to n-gram storage
+  reset_in_between: true     # Reset n-gram storage between generations
+  stop_if_unknown: true      # Stop drafting when no n-gram prediction exists
+
+# Enabled strategies (all true by default for comparison)
+strategies:
+  speculative: true          # Speculative decoding (drafter + target)
+  ngram_assisted: true       # N-gram assisted speculative decoding
+  target_autoregressive: true # Baseline autoregressive (target only)
+  drafter_autoregressive: false # Drafter-only autoregressive (reference)
+
+# Debug
+debug: false                 # Show accepted/rejected draft visualization
+use_cache: false             # KV-cache (experimental, may be unstable)
